@@ -7,7 +7,7 @@ class IndexView(View):
     def get(self, request):
         return render(request, 'index.html', {'title': 'AI Analytics'})
 
-class RagPipeline(view):
+class RagPipeline(View):
     def retrival(self, request):
         pass
     def generate(self, request):
