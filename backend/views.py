@@ -12,3 +12,6 @@ class RagPipeline(View):
         pass
     def generate(self, request):
         pass
+class Agent(View):
+    def get(self, request):
+        pass
