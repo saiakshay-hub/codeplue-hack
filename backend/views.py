@@ -1,0 +1,14 @@
+from django.shortcuts import render
+from django.views import View
+# Create your views here.
+
+
+class IndexView(View):
+    def get(self, request):
+        return render(request, 'index.html', {'title': 'AI Analytics'})
+
+class RagPipeline(view):
+    def retrival(self, request):
+        pass
+    def generate(self, request):
+        pass
