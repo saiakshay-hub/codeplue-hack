@@ -1,11 +1,15 @@
 import json
 import logging
 import os
+import threading
+import hashlib
+import json as _json
+from datetime import datetime, timezone
 from pathlib import Path
 
+import chromadb
 from django.core.exceptions import ImproperlyConfigured
 from django.http import JsonResponse
-from django.shortcuts import render
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from django.views import View
@@ -22,54 +26,300 @@ CORPUS_DIR = BASE_DIR / "corpus_data"
 CHROMA_DIR = BASE_DIR / "chroma_db"
 API_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.numes.ai/api/v1")
 MODEL_NAME = os.environ.get("DEEPSEEK_MODEL", "deepseek/deepseek-v4.1-flash:free")
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+COLLECTION_NAME = "rag_collection"
 
-class IndexView(View):
-    def get(self, request):
-        return render(request, 'index.html', {'title': 'AI Analytics'})
+# Module-level lock for thread-safe indexing across all view instances.
+_index_lock = threading.Lock()
+
 
 class RagPipeline(View):
-    def get_all_docs(self,request):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
+    # ------------------------------------------------------------------
+    # Corpus loading
+    # ------------------------------------------------------------------
+    def get_all_docs(self, request=None):
         loader = PyPDFDirectoryLoader(str(CORPUS_DIR), recursive=True)
         docs = loader.load()
         for doc in docs:
-            src_path = doc.metadata.get("source","")
+            src_path = doc.metadata.get("source", "")
             category = os.path.basename(os.path.dirname(src_path))
             doc.metadata["category"] = category
-        splitter = RecursiveCharacterTextSplitter(chunk_size=1000,chunk_overlap = 200)
-        chunks = splitter.split_documents(docs) 
+        splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+        chunks = splitter.split_documents(docs)
         return chunks
-    
+
+    # ------------------------------------------------------------------
+    # Embeddings
+    # ------------------------------------------------------------------
     def get_embeddings(self):
         return HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2",
+            model_name=EMBEDDING_MODEL,
             encode_kwargs={"normalize_embeddings": True}
-    )
-
-    def embedding(self,chunks):
-        embeddings = self.get_embeddings()
-
-        vector_store = Chroma.from_documents(
-            documents = chunks,
-            embedding = self.get_embeddings(),
-            collection_name="rag_collection",
-            persist_directory=CHROMA_DIR
         )
-        return vector_store
-    
-    def retrieval(self, query, category=None, k=4):
-        # 1. Connect to the existing Chroma database on disk
+
+    # ------------------------------------------------------------------
+    # Index metadata helpers (sidecar JSON in chroma_db/)
+    # ------------------------------------------------------------------
+    def _metadata_path(self):
+        return CHROMA_DIR / "index_metadata.json"
+
+    def _load_metadata(self):
+        path = self._metadata_path()
+        if not path.exists():
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return _json.load(f)
+        except (_json.JSONDecodeError, OSError):
+            return {}
+
+    def _save_metadata(self, metadata):
+        path = self._metadata_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            _json.dump(metadata, f, indent=2)
+
+    @staticmethod
+    def _file_hash(filepath):
+        h = hashlib.sha256()
+        with open(filepath, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _corpus_file_state(self):
+        """Return {relative_path: {hash, mtime, size}} for every PDF in corpus."""
+        state = {}
+        if not CORPUS_DIR.exists():
+            return state
+        for pdf_path in sorted(CORPUS_DIR.rglob("*.pdf")):
+            try:
+                stat = pdf_path.stat()
+                rel = str(pdf_path.relative_to(CORPUS_DIR))
+                state[rel] = {
+                    "hash": self._file_hash(pdf_path),
+                    "mtime": stat.st_mtime,
+                    "size": stat.st_size,
+                }
+            except OSError:
+                continue
+        return state
+
+    # ------------------------------------------------------------------
+    # Chroma client helpers (public API only)
+    # ------------------------------------------------------------------
+    def _chroma_client(self):
+        CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+        return chromadb.PersistentClient(path=str(CHROMA_DIR))
+
+    def _collection_exists(self, client, name):
+        try:
+            for coll in client.list_collections():
+                if coll.name == name:
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def _needs_reindex(self, client):
+        """Return (needs_reindex: bool, reason: str).
+
+        Checks collection existence, document count, embedding model identity,
+        and corpus file hashes against the stored sidecar metadata.
+        """
+        if not self._collection_exists(client, COLLECTION_NAME):
+            return True, "collection_missing"
+
+        try:
+            collection = client.get_collection(COLLECTION_NAME)
+        except Exception:
+            return True, "collection_inaccessible"
+
+        # Document count
+        try:
+            count = collection.count()
+        except Exception:
+            return True, "count_unreadable"
+        if count == 0:
+            return True, "empty_collection"
+
+        # Embedding model identity
+        try:
+            meta = collection.metadata or {}
+            if meta.get("embedding_model") != EMBEDDING_MODEL:
+                return True, f"model_changed:{meta.get('embedding_model')}->{EMBEDDING_MODEL}"
+        except Exception:
+            return True, "metadata_read_error"
+
+        # Corpus file state vs stored metadata
+        stored = self._load_metadata()
+        stored_files = stored.get("files", {})
+        current_files = self._corpus_file_state()
+
+        if not current_files:
+            return True, "no_corpus_files"
+
+        for filename, info in current_files.items():
+            if filename not in stored_files:
+                return True, f"new_file:{filename}"
+            if stored_files[filename].get("hash") != info["hash"]:
+                return True, f"changed_file:{filename}"
+
+        for filename in stored_files:
+            if filename not in current_files:
+                return True, f"deleted_file:{filename}"
+
+        return False, "index_valid"
+
+    def _recover_collection(self, client):
+        """Delete and recreate only the affected collection to recover from corruption."""
+        try:
+            client.delete_collection(COLLECTION_NAME)
+        except Exception:
+            logger.exception("Failed to delete corrupted collection; proceeding to recreate")
+        client.get_or_create_collection(COLLECTION_NAME)
+        self._save_metadata({})
+
+    # ------------------------------------------------------------------
+    # Thread-safe index initialization (double-check locking)
+    # ------------------------------------------------------------------
+    def ensure_index(self):
+        """Ensure the Chroma vector store exists and is valid before retrieval.
+
+        Uses double-check locking: a fast path without the lock, then a locked
+        path that re-checks before building.  Indexing is idempotent -- an
+        already-valid index is never rebuilt.
+        """
+        # Fast path: check without the lock
+        try:
+            client = self._chroma_client()
+            needs_reindex, _reason = self._needs_reindex(client)
+            if not needs_reindex:
+                return
+        except Exception:
+            pass  # Fall through to locked path
+
+        # Slow path: acquire lock and double-check
+        with _index_lock:
+            try:
+                client = self._chroma_client()
+                needs_reindex, reason = self._needs_reindex(client)
+                if not needs_reindex:
+                    return
+            except Exception as exc:
+                logger.exception("Cannot access Chroma database")
+                raise RuntimeError(f"Chroma database unavailable: {exc}")
+
+            # Attempt to build the index; on failure, recover and re-raise
+            try:
+                self._build_index(client)
+            except Exception as exc:
+                try:
+                    self._recover_collection(client)
+                except Exception:
+                    logger.exception("Collection recovery failed after indexing error")
+                raise RuntimeError(f"Indexing failed: {exc}")
+
+    def _build_index(self, client):
+        """Ingest corpus PDFs, chunk, embed, and persist with stable chunk IDs.
+
+        Idempotent: chunks already present (matched by stable ID) are skipped.
+        Never marks an incomplete index as valid -- if anything fails, the
+        exception propagates and the caller recovers.
+        """
+        chunks = self.get_all_docs()
+        if not chunks:
+            raise ValueError("No PDF documents found in corpus directory")
+
+        # Stable, deterministic IDs: source_file#chunk_index
+        ids = []
+        for i, chunk in enumerate(chunks):
+            source = chunk.metadata.get("source", "")
+            chunk_id = f"{source}#{i}"
+            ids.append(chunk_id)
+
+        # Get or create collection with embedding model metadata
+        try:
+            collection = client.get_or_create_collection(
+                name=COLLECTION_NAME,
+                metadata={"embedding_model": EMBEDDING_MODEL},
+            )
+        except Exception:
+            # Collection may be corrupted; recover and retry once
+            self._recover_collection(client)
+            collection = client.get_or_create_collection(
+                name=COLLECTION_NAME,
+                metadata={"embedding_model": EMBEDDING_MODEL},
+            )
+
+        # Check which chunk IDs already exist to avoid duplicates
+        try:
+            existing = collection.get(ids=ids)
+            existing_ids = set(existing.get("ids", [])) if existing.get("ids") else set()
+        except Exception:
+            existing_ids = set()
+
+        new_chunks = []
+        new_ids = []
+        for chunk, chunk_id in zip(chunks, ids):
+            if chunk_id not in existing_ids:
+                new_chunks.append(chunk)
+                new_ids.append(chunk_id)
+
+        if not new_chunks:
+            # All chunks already present; just refresh sidecar metadata
+            current_files = self._corpus_file_state()
+            meta = self._load_metadata()
+            meta["files"] = current_files
+            meta["embedding_model"] = EMBEDDING_MODEL
+            meta["last_checked"] = datetime.now(timezone.utc).isoformat()
+            meta["total_chunks"] = len(ids)
+            self._save_metadata(meta)
+            return
+
+        # Add new chunks via LangChain Chroma (handles embedding automatically)
         vector_store = Chroma(
-            collection_name="rag_collection",
+            collection_name=COLLECTION_NAME,
+            embedding_function=self.get_embeddings(),
+            persist_directory=CHROMA_DIR,
+        )
+        vector_store.add_texts(
+            texts=[c.page_content for c in new_chunks],
+            metadatas=[c.metadata for c in new_chunks],
+            ids=new_ids,
+        )
+
+        # Persist sidecar metadata after successful add
+        current_files = self._corpus_file_state()
+        meta = self._load_metadata()
+        meta["files"] = current_files
+        meta["embedding_model"] = EMBEDDING_MODEL
+        meta["last_indexed"] = datetime.now(timezone.utc).isoformat()
+        meta["total_chunks"] = len(ids)
+        self._save_metadata(meta)
+
+    # ------------------------------------------------------------------
+    # Retrieval
+    # ------------------------------------------------------------------
+    def retrieval(self, query, category=None, k=4):
+        # Ensure the index exists and is valid before retrieving.
+        # Any failure here raises a clear error rather than serving
+        # incomplete results.
+        self.ensure_index()
+
+        vector_store = Chroma(
+            collection_name=COLLECTION_NAME,
             embedding_function=self.get_embeddings(),
             persist_directory=CHROMA_DIR
         )
 
-        # 2. Configure search parameters (filter by folder name if provided)
         search_kwargs = {"k": k}
         if category:
             search_kwargs["filter"] = {"category": category}
 
-        # 3. Create a retriever and fetch the top matching chunks
         retriever = vector_store.as_retriever(
             search_type="similarity",
             search_kwargs=search_kwargs
@@ -77,7 +327,10 @@ class RagPipeline(View):
         relevant_docs = retriever.invoke(query)
         return relevant_docs
 
-    def generate(self,prompt):
+    # ------------------------------------------------------------------
+    # Generation (unchanged)
+    # ------------------------------------------------------------------
+    def generate(self, prompt):
         api_key = os.environ.get("DEEPSEEK_API_KEY")
         if not api_key:
             raise ImproperlyConfigured("DEEPSEEK_API_KEY is not configured.")
@@ -136,7 +389,7 @@ class RagPipeline(View):
 
         Do not invent verified facts.
         If information is insufficient, identify what is missing.
-    
+
         Provide a detailed and structured analysis.
         """
 

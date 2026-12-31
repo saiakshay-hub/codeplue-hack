@@ -37,7 +37,6 @@ import {
 } from "../lib/mockAI";
 import {
   allQuestionSetsComplete,
-  countAnsweredQuestions,
   emptyRequirements,
   resolveUnresolvedItem,
 } from "../lib/requirements";
@@ -983,7 +982,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     dismissToast,
   };
 
-  void countAnsweredQuestions;
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }
 

@@ -10,3 +10,6 @@ db.sqlite3
 .env
 venv/
 env/
+
+# Vector database (generated at runtime by RAG pipeline)
+chroma_db/

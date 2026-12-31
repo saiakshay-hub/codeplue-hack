@@ -91,7 +91,6 @@ function generateScope(
     ...(demo ? [`Signature demo: ${demo}`] : []),
   ]);
 
-  void sets;
   return {
     summary,
     inScope,
