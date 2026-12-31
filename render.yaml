@@ -1,0 +1,59 @@
+# Render Blueprint — HackBrief AI Backend (Django)
+# Apply this in Render dashboard: Blueprints -> "Use existing blueprint"
+# or create a Web Service manually and paste these settings.
+
+services:
+  - type: web
+    name: hackbrief-ai-backend
+    env: python
+    region: oregon
+    plan: standard
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "gunicorn ai_analytics.wsgi:application --bind 0.0.0.0:$PORT --workers 2"
+    envVars:
+      - key: DJANGO_SETTINGS_MODULE
+        value: ai_analytics.settings
+      - key: DJANGO_SECRET_KEY
+        generateValue: true
+      - key: DJANGO_DEBUG
+        value: "False"
+      - key: DJANGO_ALLOWED_HOSTS
+        value: "your-backend.onrender.com"
+      - key: DB_ENGINE
+        value: "django.db.backends.mysql"
+      - key: DB_NAME
+        value: "ai_analyst"
+      - key: DB_USER
+        value: "root"
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_HOST
+        value: "127.0.0.1"
+      - key: DB_PORT
+        value: "3306"
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: DEEPSEEK_BASE_URL
+        value: "https://api.numes.ai/api/v1"
+      - key: DEEPSEEK_MODEL
+        value: "deepseek/deepseek-v4.1-flash:free"
+      - key: CORS_ALLOWED_ORIGINS
+        value: "https://your-frontend.vercel.app"
+      - key: CSRF_TRUSTED_ORIGINS
+        value: "https://your-frontend.vercel.app"
+      - key: SESSION_COOKIE_SECURE
+        value: "True"
+      - key: CSRF_COOKIE_SECURE
+        value: "True"
+      - key: CHROMA_DIR
+        value: "/opt/render/project/src/chroma_db"
+    disk:
+      name: chroma-data
+      mountPath: /opt/render/project/src/chroma_db
+      sizeGB: 1
+
+databases:
+  - type: postgres
+    name: hackbrief-ai-db
+    plan: free
+    ipAllowList: []
