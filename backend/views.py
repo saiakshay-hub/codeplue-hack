@@ -1,5 +1,6 @@
 from django.shortcuts import render
 from django.views import View
+from langchain_community.document_loaders.pdf import PyPDFLoader
 # Create your views here.
 
 
