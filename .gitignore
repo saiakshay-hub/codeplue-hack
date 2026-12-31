@@ -11,6 +11,7 @@ db.sqlite3
 venv/
 env/
 .venv/
-
+__pycache__/
+*.py[cod]
 # Vector database (generated at runtime by RAG pipeline)
 chroma_db/.venv/
