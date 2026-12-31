@@ -23,7 +23,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useApp } from "../context/AppContext";
-import { generateQuestionSets } from "../lib/mockAI";
+import { getQuestionSets } from "../lib/mockAI";
 import {
   countAnsweredQuestions,
   describeScope,
@@ -384,7 +384,7 @@ export function Requirements() {
     );
   }
 
-  const sets = generateQuestionSets(project.idea, project.domain);
+  const sets = getQuestionSets(project);
 
   if (project.step === "idea" || project.step === "questions") {
     return (

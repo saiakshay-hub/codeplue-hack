@@ -12,6 +12,7 @@ import type {
   AnswerValue,
   Brief,
   Project,
+  QuestionSet,
   RequirementCategory,
   Scope,
   Theme,
@@ -41,6 +42,7 @@ import {
   resolveUnresolvedItem,
 } from "../lib/requirements";
 import { uid } from "../lib/utils";
+import type { AgentResponse } from "../lib/agentApi";
 
 const WORKSPACE_KEY = "hackbrief.workspace.v1";
 const THEME_KEY = "hackbrief.theme.v1";
@@ -57,6 +59,7 @@ interface AppContextValue {
   toasts: Toast[];
   getProject: (id: string | undefined) => Project | undefined;
   createProject: (idea: string) => { project: Project; reply: string };
+  applyAgentResponse: (projectId: string, response: AgentResponse) => void;
   recordIdeaAnalysis: (projectId: string, reply: string) => void;
   addUserMessage: (projectId: string, content: string) => void;
   addFollowUpReply: (projectId: string, content: string) => void;
@@ -221,8 +224,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       questionSetIndex: 0,
       answers: {},
       requirements: emptyRequirements(),
+      agentWorkflow: true,
+      agentStatus: "pending",
     };
-    const reply = generateAnalystReply(idea, domain, title);
+    const reply = "";
     setWorkspace((prev) => ({
       ...prev,
       projects: [project, ...prev.projects],
@@ -232,6 +237,81 @@ export function AppProvider({ children }: { children: ReactNode }) {
       ),
     }));
     return { project, reply };
+  };
+
+  const applyAgentResponse = (projectId: string, response: AgentResponse) => {
+    const now = new Date().toISOString();
+    setWorkspace((prev) => {
+      const project = prev.projects.find((item) => item.id === projectId);
+      if (!project || !project.agentWorkflow) return prev;
+
+      const nextQuestionSets = [...(project.agentQuestionSets ?? [])];
+      if (response.status === "needs_information") {
+        const batch = nextQuestionSets.length + 1;
+        const firstIndex = nextQuestionSets.reduce(
+          (total, set) => total + set.questions.length,
+          0,
+        );
+        nextQuestionSets.push({
+          id: `agent-followups-${batch}`,
+          title: `Follow-up ${batch}`,
+          description: "Answer these questions to complete your project analysis.",
+          icon: "sparkles",
+          questions: response.questions.map((prompt, index) => ({
+            id: `agent_${batch}_${index + 1}`,
+            prompt,
+            type: "text",
+            required: true,
+            requirementLabel: `AI clarification ${firstIndex + index + 1}`,
+            requirementCategory: "Decision",
+          })),
+        });
+      }
+
+      const analysis =
+        response.status === "analysis_completed" ? response.analysis?.trim() ?? "" : undefined;
+      const assistantMessage: AnalystMessage = {
+        id: uid("msg"),
+        role: "assistant",
+        content: analysis || response.message,
+        createdAt: now,
+        kind: response.status === "analysis_completed" || project.agentStatus === "pending"
+          ? "analysis"
+          : "followup",
+      };
+      const updated: Project = {
+        ...project,
+        agentQuestionSets: nextQuestionSets,
+        agentStatus: response.status,
+        agentAnalysis: analysis ?? project.agentAnalysis,
+        status: "in_progress",
+        step: response.status === "needs_information" ? "questions" : "requirements",
+        progress: Math.max(project.progress, response.status === "needs_information" ? 20 : 70),
+        messages: [
+          ...project.messages.filter(
+            (message) =>
+              !(response.status === "needs_information" && message.kind === "confirmation"),
+          ),
+          assistantMessage,
+        ],
+        updatedAt: now,
+      };
+      return {
+        ...prev,
+        projects: prev.projects.map((item) => (item.id === projectId ? updated : item)),
+        activities: prependActivity(
+          prev.activities,
+          makeActivity(
+            "analysis",
+            response.status === "analysis_completed"
+              ? `Completed AI analysis for ${updated.title}`
+              : `Requested project clarification for ${updated.title}`,
+            updated,
+            now,
+          ),
+        ),
+      };
+    });
   };
 
   const recordIdeaAnalysis = (projectId: string, reply: string) => {
@@ -406,7 +486,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         break;
       }
     }
-    if (replyIndex >= 0) {
+    if (replyIndex >= 0 && project.agentWorkflow) {
+      messages.splice(replyIndex, 1);
+    } else if (replyIndex >= 0) {
       const reply = messages[replyIndex];
       const variant = (reply.variant ?? 0) + 1;
       messages[replyIndex] = {
@@ -762,15 +844,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     const domain = detectDomain(nextIdea);
     const sets = generateQuestionSets(nextIdea, domain);
-    const reply = generateAnalystReply(nextIdea, domain, nextTitle);
+    const reply = project.agentWorkflow
+      ? ""
+      : generateAnalystReply(nextIdea, domain, nextTitle);
     const updated: Project = {
       ...project,
       title: nextTitle,
       idea: nextIdea,
       domain,
-      status: "in_progress",
-      step: "questions",
-      progress: 20,
+      status: project.agentWorkflow ? "draft" : "in_progress",
+      step: project.agentWorkflow ? "idea" : "questions",
+      progress: project.agentWorkflow ? 12 : 20,
       messages: [
         {
           id: uid("msg"),
@@ -779,16 +863,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
           createdAt: now,
           kind: "user",
         },
-        {
-          id: uid("msg"),
-          role: "assistant",
-          content: reply,
-          createdAt: now,
-          kind: "analysis",
-        },
+        ...(reply
+          ? [{
+              id: uid("msg"),
+              role: "assistant" as const,
+              content: reply,
+              createdAt: now,
+              kind: "analysis" as const,
+            }]
+          : []),
       ],
       questionSetIndex: 0,
       answers: {},
+      agentStatus: project.agentWorkflow ? "pending" : undefined,
+      agentQuestionSets: project.agentWorkflow ? [] : undefined,
+      agentAnalysis: undefined,
       requirements: emptyRequirements(),
       brief: undefined,
       updatedAt: now,
@@ -869,6 +958,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     toasts,
     getProject,
     createProject,
+    applyAgentResponse,
     recordIdeaAnalysis,
     addUserMessage,
     addFollowUpReply,

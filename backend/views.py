@@ -1,29 +1,27 @@
-from django.shortcuts import render
-from django.template import response
+import json
+import logging
+import os
+from pathlib import Path
+
+from django.core.exceptions import ImproperlyConfigured
 from django.http import JsonResponse
+from django.shortcuts import render
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
 from django.views import View
 from langchain_chroma import Chroma
-import os
-import json
 from langchain_community.document_loaders import PyPDFDirectoryLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
-from openai import OpenAI
-# Create your views here.
+from openai import OpenAI, OpenAIError
 
-BASE_DIR = os.path.dirname(
-    os.path.dirname(os.path.abspath(__file__))
-)
+logger = logging.getLogger(__name__)
 
-CORPUS_DIR = os.path.join(BASE_DIR, "corpus_data")
-CHROMA_DIR = os.path.join(BASE_DIR, "chroma_db")
-
-client = OpenAI(
-    base_url="https://api.numes.ai/api/v1",
-    api_key=os.environ["sk-numes-v1-ad055c18d250b9dc020a97d0784165d77d5f9ae296824aa4540ef8b72d5400b1"]
-)
-
-MODEL_NAME = "deepseek/deepseek-v4.1-flash:free"
+BASE_DIR = Path(__file__).resolve().parent.parent
+CORPUS_DIR = BASE_DIR / "corpus_data"
+CHROMA_DIR = BASE_DIR / "chroma_db"
+API_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.numes.ai/api/v1")
+MODEL_NAME = os.environ.get("DEEPSEEK_MODEL", "deepseek/deepseek-v4.1-flash:free")
 
 class IndexView(View):
     def get(self, request):
@@ -31,16 +29,14 @@ class IndexView(View):
 
 class RagPipeline(View):
     def get_all_docs(self,request):
-        loader = PyPDFDirectoryLoader("corpus_data/",recursive=True) 
+        loader = PyPDFDirectoryLoader(str(CORPUS_DIR), recursive=True)
         docs = loader.load()
-        print("total pages:",len(docs))
         for doc in docs:
             src_path = doc.metadata.get("source","")
             category = os.path.basename(os.path.dirname(src_path))
             doc.metadata["category"] = category
         splitter = RecursiveCharacterTextSplitter(chunk_size=1000,chunk_overlap = 200)
         chunks = splitter.split_documents(docs) 
-        print("total chunks:",len(chunks))
         return chunks
     
     def get_embeddings(self):
@@ -79,10 +75,13 @@ class RagPipeline(View):
             search_kwargs=search_kwargs
         )
         relevant_docs = retriever.invoke(query)
-        print(relevant_docs)
         return relevant_docs
 
     def generate(self,prompt):
+        api_key = os.environ.get("DEEPSEEK_API_KEY")
+        if not api_key:
+            raise ImproperlyConfigured("DEEPSEEK_API_KEY is not configured.")
+        client = OpenAI(base_url=API_BASE_URL, api_key=api_key)
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=[
@@ -102,6 +101,7 @@ class RagPipeline(View):
             temperature=0.2,
             max_tokens=4000)
         return response.choices[0].message.content
+
     def analyze(self, project_info, answers=None):
 
         docs = self.retrieval(
@@ -142,95 +142,172 @@ class RagPipeline(View):
 
         return self.generate(prompt)
 
+@method_decorator(csrf_exempt, name="dispatch")
 class Agent(View):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.rag = RagPipeline()
 
     def post(self, request):
+        try:
+            data = json.loads(request.body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JsonResponse({
+                "status": "error",
+                "message": "Request body must contain valid JSON.",
+            }, status=400)
+
+        if not isinstance(data, dict):
+            return JsonResponse({
+                "status": "error",
+                "message": "Request body must be a JSON object.",
+            }, status=400)
+
+        project_info = data.get("project_info")
+        answers = data.get("answers", {})
+        previous_questions = data.get("previous_questions", [])
+        follow_up = data.get("follow_up", "")
+        if not isinstance(project_info, str) or not project_info.strip():
+            return JsonResponse({
+                "status": "error",
+                "message": "Project information is required.",
+            }, status=400)
+        if len(project_info) > 12000:
+            return JsonResponse({
+                "status": "error",
+                "message": "Project information must be 12,000 characters or fewer.",
+            }, status=400)
+        if not isinstance(answers, dict) or not isinstance(previous_questions, list):
+            return JsonResponse({
+                "status": "error",
+                "message": "Answers must be an object and previous_questions must be a list.",
+            }, status=400)
+        if not all(isinstance(question, str) for question in previous_questions):
+            return JsonResponse({
+                "status": "error",
+                "message": "Each previous question must be text.",
+            }, status=400)
+        if not isinstance(follow_up, str) or len(follow_up) > 3000:
+            return JsonResponse({
+                "status": "error",
+                "message": "Follow-up text must be 3,000 characters or fewer.",
+            }, status=400)
+        if not os.environ.get("DEEPSEEK_API_KEY"):
+            return JsonResponse({
+                "status": "error",
+                "message": "The AI service is not configured. Set DEEPSEEK_API_KEY on the Django server.",
+            }, status=503)
 
         try:
-            # 1. Receive frontend input
-            data = json.loads(request.body)
-
-            project_info = data.get("project_info", "")
-            answers = data.get("answers", {})
-
-            if not project_info:
-                return JsonResponse({
-                    "status": "error",
-                    "message": "Project information is required."
-                }, status=400)
-
-            # 2. Retrieve relevant documents
-            docs = self.rag.retrieval(
-                query=project_info,
-                k=4
-            )
-
-            context = "\n\n".join(
-                doc.page_content for doc in docs
-            )
-
-            # 3. Prepare prompt
+            docs = self.rag.retrieval(query=project_info, k=4)
+            context = "\n\n".join(doc.page_content for doc in docs)
             prompt = f"""
-            You are an AI product and software analytics agent.
+            You are an AI product and software analytics agent. Assess whether you
+            have enough information for a useful project analysis.
 
             PROJECT INFORMATION:
             {project_info}
 
-            PREVIOUS ANSWERS:
-            {answers}
+            ANSWERS TO PREVIOUS QUESTIONS:
+            {json.dumps(answers, ensure_ascii=False)}
 
-            REFERENCE KNOWLEDGE:
-            {context}
+            QUESTIONS ALREADY ASKED:
+            {json.dumps(previous_questions, ensure_ascii=False)}
 
-            Analyze the project.
+            ADDITIONAL USER CONTEXT:
+            {follow_up or "None"}
 
-            If essential information is missing:
-            - Return status needs_information.
-            - Generate up to 5 useful follow-up questions.
+            REFERENCE KNOWLEDGE RETRIEVED FOR THIS PROJECT:
+            {context or "No relevant documents found."}
 
-            If sufficient information is available:
-            - Return status analysis_completed.
-            - Provide a detailed project analysis.
+            Ask only for essential missing information. If needed, return up to 5
+            concise, useful follow-up questions that have not already been asked.
+            Otherwise, provide a detailed project analysis covering the problem,
+            intended users, scope, risks, assumptions, and practical improvements.
+            Use general knowledge and reasoning too; do not invent verified facts.
 
-            Use general knowledge and reasoning too.
-            Do not restrict yourself to the reference documents.
-            Do not invent facts.
-
-            Return valid JSON with these fields:
-
+            Return valid JSON with exactly these fields:
             {{
-                "status": "needs_information or analysis_completed",
-                "message": "Your response",
+                "status": "needs_information" or "analysis_completed",
+                "message": "A concise response for the conversation",
                 "questions": [],
                 "analysis": null
             }}
+            For needs_information, analysis must be null and questions must contain
+            at least one question. For analysis_completed, questions must be empty
+            and analysis must contain the final analysis as text.
             """
-
-            # 4. Call DeepSeek
             result = self.rag.generate(prompt)
-
-            # 5. Parse model response
+            if not result:
+                raise ValueError("The AI provider returned an empty response.")
             result = result.strip()
-
             if result.startswith("```"):
                 result = result.split("\n", 1)[1]
                 result = result.rsplit("```", 1)[0].strip()
 
             response_data = json.loads(result)
+            if not isinstance(response_data, dict):
+                raise ValueError("The AI provider response must be a JSON object.")
 
+            status = response_data.get("status")
+            message = response_data.get("message")
+            questions = response_data.get("questions")
+            analysis = response_data.get("analysis")
+            if not isinstance(status, str) or status not in {
+                "needs_information",
+                "analysis_completed",
+            }:
+                raise ValueError("The AI provider returned an unsupported status.")
+            if not isinstance(message, str):
+                raise ValueError("The AI provider response is missing a message.")
+
+            if status == "needs_information":
+                if not isinstance(questions, list) or not questions:
+                    raise ValueError("The AI provider returned no follow-up questions.")
+                questions = [
+                    question.strip()
+                    for question in questions[:5]
+                    if isinstance(question, str) and question.strip()
+                ]
+                if not questions:
+                    raise ValueError("The AI provider returned no usable follow-up questions.")
+                response_data = {
+                    "status": status,
+                    "message": message,
+                    "questions": questions,
+                    "analysis": None,
+                }
+            else:
+                if not isinstance(analysis, str) or not analysis.strip():
+                    raise ValueError("The AI provider returned no final analysis.")
+                response_data = {
+                    "status": status,
+                    "message": message,
+                    "questions": [],
+                    "analysis": analysis.strip(),
+                }
             return JsonResponse(response_data)
-
-        except json.JSONDecodeError:
+        except ImproperlyConfigured:
+            logger.exception("Agent API configuration error.")
             return JsonResponse({
                 "status": "error",
-                "message": "Invalid JSON input or model response."
-            }, status=400)
-
-        except Exception as e:
+                "message": "The AI service is not configured. Set DEEPSEEK_API_KEY on the Django server.",
+            }, status=503)
+        except OpenAIError:
+            logger.exception("Agent AI provider request failed.")
             return JsonResponse({
                 "status": "error",
-                "message": str(e)
+                "message": "The AI provider could not complete the request. Please try again.",
+            }, status=502)
+        except (json.JSONDecodeError, ValueError):
+            logger.exception("Agent could not parse a valid AI response.")
+            return JsonResponse({
+                "status": "error",
+                "message": "The AI service returned an invalid response. Please try again.",
+            }, status=502)
+        except Exception:
+            logger.exception("Agent request failed.")
+            return JsonResponse({
+                "status": "error",
+                "message": "The analysis request failed. Please try again.",
             }, status=500)

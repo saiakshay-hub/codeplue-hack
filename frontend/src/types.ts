@@ -148,6 +148,10 @@ export interface Project {
   questionSetIndex: number;
   answers: Record<string, AnswerValue>;
   requirements: RequirementsState;
+  agentWorkflow?: boolean;
+  agentStatus?: "pending" | "needs_information" | "analysis_completed";
+  agentQuestionSets?: QuestionSet[];
+  agentAnalysis?: string;
   brief?: Brief;
   isSample?: boolean;
 }

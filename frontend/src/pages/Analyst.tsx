@@ -25,6 +25,7 @@ import {
   generateFollowUpReply,
   getQuestionSets,
 } from "../lib/mockAI";
+import { requestAgent } from "../lib/agentApi";
 import { allQuestionSetsComplete } from "../lib/requirements";
 import { projectRoute, sleep, stepLabel, truncate } from "../lib/utils";
 import type { AnalystMessage, AnswerValue, Project, Question } from "../types";
@@ -47,6 +48,26 @@ const HERO_SUGGESTIONS = [
   "A campus food-waste tracker with AI actions",
   "A financial copilot for gig workers",
 ];
+
+function makeAgentRequest(project: Project, followUp?: string) {
+  const questionSets = getQuestionSets(project);
+  const answers: Record<string, AnswerValue> = {};
+  const previousQuestions: string[] = [];
+  for (const set of questionSets) {
+    for (const question of set.questions) {
+      previousQuestions.push(question.prompt);
+      if (project.answers[question.id] !== undefined) {
+        answers[question.prompt] = project.answers[question.id];
+      }
+    }
+  }
+  return {
+    project_info: project.idea,
+    answers,
+    previous_questions: previousQuestions,
+    ...(followUp ? { follow_up: followUp } : {}),
+  };
+}
 
 function fallbackCopy(text: string): boolean {
   try {
@@ -132,6 +153,7 @@ export function Analyst() {
     projects,
     getProject,
     createProject,
+    applyAgentResponse,
     recordIdeaAnalysis,
     addUserMessage,
     addFollowUpReply,
@@ -151,6 +173,8 @@ export function Analyst() {
   const [input, setInput] = useState("");
   const [heroError, setHeroError] = useState("");
   const [starting, setStarting] = useState(false);
+  const [agentError, setAgentError] = useState("");
+  const [agentRetryFollowUp, setAgentRetryFollowUp] = useState<string | undefined>();
 
   const [followUp, setFollowUp] = useState("");
   const [thinking, setThinking] = useState(false);
@@ -173,8 +197,11 @@ export function Analyst() {
 
   const needsAnalysis = Boolean(
     project &&
-      project.step === "idea" &&
-      !project.messages.some((message) => message.role === "assistant"),
+      (project.agentWorkflow
+        ? project.agentStatus === "pending" &&
+          !project.messages.some((message) => message.role === "assistant")
+        : project.step === "idea" &&
+          !project.messages.some((message) => message.role === "assistant")),
   );
 
   const resumable = useMemo(() => {
@@ -205,6 +232,8 @@ export function Analyst() {
     setStarting(false);
     setFollowUp("");
     setHeroError("");
+    setAgentError("");
+    setAgentRetryFollowUp(undefined);
     setEditingMessageId(null);
     setEditDraft("");
     setEditError("");
@@ -214,21 +243,51 @@ export function Analyst() {
     setPendingIdeaReset(null);
   }, [projectId]);
 
+  const requestDjango = async (
+    target: Project,
+    followUpText: string | undefined,
+    token: number,
+  ) => {
+    setAgentError("");
+    try {
+      const response = await requestAgent(makeAgentRequest(target, followUpText));
+      applyAgentResponse(target.id, response);
+      setAgentRetryFollowUp(undefined);
+    } catch (error) {
+      if (aliveRef.current && typingTokenRef.current === token) {
+        setAgentRetryFollowUp(followUpText);
+        setAgentError(
+          error instanceof Error ? error.message : "The Django analysis request failed.",
+        );
+      }
+    } finally {
+      if (aliveRef.current && typingTokenRef.current === token) setThinking(false);
+    }
+  };
+
   useEffect(() => {
     if (!needsAnalysis || !project) return;
     let cancelled = false;
     const activeProject = project;
-    const reply = generateAnalystReply(activeProject.idea, activeProject.domain, activeProject.title);
     typingTokenRef.current += 1;
     const token = typingTokenRef.current;
     setThinkingMode("analysis");
     setThinking(true);
-    (async () => {
-      await sleep(1500);
-      if (cancelled) return;
-      recordIdeaAnalysis(activeProject.id, reply);
-      if (aliveRef.current && typingTokenRef.current === token) setThinking(false);
-    })();
+    if (activeProject.agentWorkflow) {
+      void requestDjango(activeProject, undefined, token);
+    } else {
+      const reply = generateAnalystReply(
+        activeProject.idea,
+        activeProject.domain,
+        activeProject.title,
+      );
+      (async () => {
+        await sleep(1500);
+        if (cancelled) return;
+        recordIdeaAnalysis(activeProject.id, reply);
+        if (aliveRef.current && typingTokenRef.current === token) setThinking(false);
+      })();
+    }
     return () => {
       cancelled = true;
     };
@@ -283,6 +342,10 @@ export function Analyst() {
     setThinkingMode("followup");
     setThinking(true);
     addUserMessage(activeProject.id, message);
+    if (activeProject.agentWorkflow) {
+      await requestDjango(activeProject, message, token);
+      return;
+    }
     await sleep(1250);
     const reply = generateFollowUpReply(
       activeProject.idea,
@@ -304,6 +367,15 @@ export function Analyst() {
       event.preventDefault();
       void handleFollowUp();
     }
+  };
+
+  const retryAgentRequest = () => {
+    if (!project || busy) return;
+    typingTokenRef.current += 1;
+    const token = typingTokenRef.current;
+    setThinkingMode("analysis");
+    setThinking(true);
+    void requestDjango(project, agentRetryFollowUp, token);
   };
 
   const handleCopy = (message: AnalystMessage) => {
@@ -337,6 +409,15 @@ export function Analyst() {
     if (!project || busy) return;
     const activeProject = project;
     setRegeneratingId(message.id);
+    if (activeProject.agentWorkflow) {
+      typingTokenRef.current += 1;
+      const token = typingTokenRef.current;
+      setThinkingMode("analysis");
+      setThinking(true);
+      await requestDjango(activeProject, undefined, token);
+      setRegeneratingId((current) => (current === message.id ? null : current));
+      return;
+    }
     await sleep(900);
     if (!aliveRef.current) return;
     const ok = regenerateReply(activeProject.id, message.id);
@@ -351,7 +432,11 @@ export function Analyst() {
     const nextAnswers = { ...activeProject.answers, [questionId]: value };
     const nextActive = getActiveQuestion(sets, nextAnswers);
     const nextComplete = allQuestionSetsComplete(sets, nextAnswers);
-    const mode: TypingMode = nextComplete && !nextActive ? "confirmation" : "question";
+    const mode: TypingMode = activeProject.agentWorkflow
+      ? "analysis"
+      : nextComplete && !nextActive
+        ? "confirmation"
+        : "question";
 
     const result = answerQuestion(activeProject.id, questionId, value);
     if (!result.changed) return;
@@ -360,6 +445,18 @@ export function Analyst() {
     const token = typingTokenRef.current;
     setThinkingMode(mode);
     setThinking(true);
+    if (activeProject.agentWorkflow && result.allComplete) {
+      void requestDjango(
+        { ...activeProject, answers: nextAnswers },
+        undefined,
+        token,
+      );
+      return;
+    }
+    if (activeProject.agentWorkflow) {
+      setThinking(false);
+      return;
+    }
     (async () => {
       await sleep(mode === "confirmation" ? 1000 : 850);
       if (aliveRef.current && typingTokenRef.current === token) setThinking(false);
@@ -375,6 +472,17 @@ export function Analyst() {
       return;
     }
     pushToast("Answer updated. Requirements refreshed.");
+    if (project.agentWorkflow && result.allComplete) {
+      typingTokenRef.current += 1;
+      const token = typingTokenRef.current;
+      setThinkingMode("analysis");
+      setThinking(true);
+      void requestDjango(
+        { ...project, answers: { ...project.answers, [question.id]: value } },
+        undefined,
+        token,
+      );
+    }
   };
 
   const cancelEdit = () => {
@@ -432,7 +540,16 @@ export function Analyst() {
     }
     const updated = editUserMessage(project.id, message.id, cleaned);
     cancelEdit();
-    if (updated) pushToast("Message updated. Reply refreshed.");
+    if (updated) {
+      pushToast(project.agentWorkflow ? "Message updated. Refreshing the analysis." : "Message updated. Reply refreshed.");
+      if (project.agentWorkflow) {
+        typingTokenRef.current += 1;
+        const token = typingTokenRef.current;
+        setThinkingMode("followup");
+        setThinking(true);
+        void requestDjango(project, cleaned, token);
+      }
+    }
   };
 
   const confirmIdeaReset = () => {
@@ -757,7 +874,7 @@ export function Analyst() {
           <div className="ml-auto flex items-center gap-2">
             <span className="hidden items-center gap-1.5 rounded-full border border-ink-200/70 bg-white px-2.5 py-1 font-mono text-[9.5px] font-medium uppercase tracking-[0.14em] text-ink-500 dark:border-white/10 dark:bg-white/[0.04] dark:text-slate-400 sm:inline-flex">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              Mock AI · Local
+              {project.agentWorkflow ? "Django Agent" : "Mock AI · Local"}
             </span>
             <span className="rounded-full bg-brand-50 px-2.5 py-1 font-mono text-[10px] font-semibold text-brand-700 dark:bg-brand-500/15 dark:text-brand-200">
               {project.progress}% ready
@@ -794,6 +911,27 @@ export function Analyst() {
                 />
               );
             })}
+
+            {agentError ? (
+              <div
+                role="alert"
+                className="flex flex-col gap-3 rounded-2xl border border-rose-200 bg-rose-50/80 p-4 text-sm text-rose-800 dark:border-rose-400/20 dark:bg-rose-500/[0.07] dark:text-rose-200 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <p className="flex items-start gap-2">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{agentError}</span>
+                </p>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={retryAgentRequest}
+                >
+                  Retry request
+                </Button>
+              </div>
+            ) : null}
 
             {activeQuestion && !hideActiveQuestion ? (
               <ChatQuestionCard
@@ -863,8 +1001,9 @@ export function Analyst() {
             </form>
             <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1 text-[11px] text-ink-400 dark:text-slate-500">
               <p>
-                Mock analyst · replies are generated in your browser. Press Enter to send, Shift +
-                Enter for a new line.
+                {project.agentWorkflow
+                  ? "Analysis and follow-up questions run on the Django backend. Press Enter to send, Shift + Enter for a new line."
+                  : "Mock analyst · replies are generated in your browser. Press Enter to send, Shift + Enter for a new line."}
               </p>
               {followUp.length > 0 ? (
                 <span className="font-mono text-[10px]">{followUp.length}/500</span>

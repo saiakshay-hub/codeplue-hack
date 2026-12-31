@@ -296,7 +296,11 @@ export function generateQuestionSets(idea: string, domainKey: DomainKey): Questi
   return [setOne, setTwo, setThree];
 }
 
-export function getQuestionSets(project: Pick<Project, "idea" | "domain">): QuestionSet[] {
+export function getQuestionSets(
+  project: Pick<Project, "idea" | "domain"> &
+    Partial<Pick<Project, "agentWorkflow" | "agentQuestionSets">>,
+): QuestionSet[] {
+  if (project.agentWorkflow) return project.agentQuestionSets ?? [];
   return generateQuestionSets(project.idea, project.domain);
 }
 

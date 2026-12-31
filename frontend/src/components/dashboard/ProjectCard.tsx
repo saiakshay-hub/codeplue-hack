@@ -72,6 +72,17 @@ export function ProjectCard({ project, onDelete, index = 0 }: ProjectCardProps) 
         </p>
       </div>
 
+      {project.agentAnalysis ? (
+        <details className="relative mt-4 rounded-2xl border border-brand-200/70 bg-brand-50/60 px-3.5 py-3 dark:border-brand-400/20 dark:bg-brand-500/[0.06]">
+          <summary className="cursor-pointer text-xs font-bold text-brand-700 marker:text-brand-500 dark:text-brand-200">
+            Final AI analysis
+          </summary>
+          <p className="mt-2 max-h-52 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-ink-600 dark:text-slate-300">
+            {project.agentAnalysis}
+          </p>
+        </details>
+      ) : null}
+
       <div className="relative mt-5">
         <div className="flex items-center justify-between text-xs">
           <span className="font-semibold text-ink-700 dark:text-slate-300">

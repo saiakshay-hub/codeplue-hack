@@ -185,6 +185,7 @@ function makeAnswerMessage(
  * needs to change.
  */
 export function ensureTranscript(project: Project, nowIso = new Date().toISOString()): Project {
+  if (project.agentWorkflow) return project;
   const sets = getQuestionSets(project);
   const flat = flattenQuestions(sets);
   const answers: Record<string, AnswerValue> = { ...project.answers };
@@ -283,7 +284,7 @@ export function ensureTranscript(project: Project, nowIso = new Date().toISOStri
 
   const transcriptComplete = isTranscriptComplete(sets, answers);
   const confirmationIndex = nextMessages.findIndex((message) => message.kind === "confirmation");
-  if (transcriptComplete) {
+  if (transcriptComplete && !project.agentWorkflow) {
     const content = generateConfirmationReply(
       project,
       sets,
@@ -432,7 +433,7 @@ export function applyAnswer(
     updatedAt: nowIso,
   };
 
-  if (transcriptComplete) {
+  if (transcriptComplete && !project.agentWorkflow) {
     const variant = confirmationIndex >= 0 ? messages[confirmationIndex].variant ?? 0 : 0;
     const confirmationContent = generateConfirmationReply(baseProject, sets, answers, variant);
     if (confirmationIndex >= 0) {
