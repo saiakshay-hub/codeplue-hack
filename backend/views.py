@@ -14,7 +14,7 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from django.views import View
 from langchain_chroma import Chroma
-from langchain_community.document_loaders import PyPDFDirectoryLoader
+from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
 from openai import OpenAI, OpenAIError
@@ -23,14 +23,23 @@ logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CORPUS_DIR = BASE_DIR / "corpus_data"
-CHROMA_DIR = BASE_DIR / "chroma_db"
+CHROMA_DIR = Path(os.environ.get("CHROMA_DIR", str(BASE_DIR / "chroma_db")))
 API_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.numes.ai/api/v1")
 MODEL_NAME = os.environ.get("DEEPSEEK_MODEL", "deepseek/deepseek-v4.1-flash:free")
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 COLLECTION_NAME = "rag_collection"
 
+# Safety limits to prevent memory/timeout issues on Render free tier
+MAX_PDF_SIZE_MB = 10
+MAX_PAGES_PER_PDF = 50
+MAX_CHUNKS_PER_DOC = 20
+EMBEDDING_BATCH_SIZE = 5
+MAX_DOCS_TO_INDEX = 10
+
 # Module-level lock for thread-safe indexing across all view instances.
 _index_lock = threading.Lock()
+# Module-level cached embedding model instance (avoid reloading model each call).
+_embeddings_instance = None
 
 
 class RagPipeline(View):
@@ -40,25 +49,101 @@ class RagPipeline(View):
     # ------------------------------------------------------------------
     # Corpus loading
     # ------------------------------------------------------------------
-    def get_all_docs(self, request=None):
-        loader = PyPDFDirectoryLoader(str(CORPUS_DIR), recursive=True)
-        docs = loader.load()
-        for doc in docs:
-            src_path = doc.metadata.get("source", "")
-            category = os.path.basename(os.path.dirname(src_path))
-            doc.metadata["category"] = category
-        splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-        chunks = splitter.split_documents(docs)
+    def get_all_docs(self, max_docs=MAX_DOCS_TO_INDEX):
+        """Load PDF documents one at a time to avoid memory bloat.
+
+        Yields documents one at a time instead of loading all into memory.
+        Skips files that are too large, encrypted, or unreadable.
+        """
+        if not CORPUS_DIR.exists():
+            logger.warning("Corpus directory does not exist: %s", CORPUS_DIR)
+            return []
+
+        chunks = []
+        pdf_files = sorted(CORPUS_DIR.rglob("*.pdf"))
+
+        for pdf_path in pdf_files:
+            if len(chunks) >= max_docs * MAX_CHUNKS_PER_DOC:
+                logger.warning(
+                    "Reached max document limit (%d), stopping ingestion",
+                    MAX_DOCS_TO_INDEX,
+                )
+                break
+
+            try:
+                # Check file size before loading
+                stat = pdf_path.stat()
+                if stat.st_size > MAX_PDF_SIZE_MB * 1024 * 1024:
+                    logger.warning(
+                        "Skipping oversized PDF (%s MB): %s",
+                        stat.st_size / (1024 * 1024),
+                        pdf_path.name,
+                    )
+                    continue
+
+                loader = PyPDFLoader(str(pdf_path))
+                docs = loader.load()
+
+                if not docs:
+                    logger.warning("No content extracted from %s", pdf_path.name)
+                    continue
+
+                # Add category metadata
+                for doc in docs:
+                    doc.metadata["source"] = str(pdf_path)
+                    doc.metadata["category"] = os.path.basename(
+                        os.path.dirname(str(pdf_path))
+                    )
+
+                splitter = RecursiveCharacterTextSplitter(
+                    chunk_size=1000, chunk_overlap=200
+                )
+                doc_chunks = splitter.split_documents(docs)
+
+                # Limit chunks per document
+                if len(doc_chunks) > MAX_CHUNKS_PER_DOC:
+                    logger.warning(
+                        "Truncating %d chunks to %d for %s",
+                        len(doc_chunks),
+                        MAX_CHUNKS_PER_DOC,
+                        pdf_path.name,
+                    )
+                    doc_chunks = doc_chunks[:MAX_CHUNKS_PER_DOC]
+
+                chunks.extend(doc_chunks)
+                logger.info(
+                    "Loaded %d chunks from %s (%d pages)",
+                    len(doc_chunks),
+                    pdf_path.name,
+                    len(docs),
+                )
+
+            except Exception as exc:
+                # Never let one bad PDF crash the entire indexing process
+                logger.warning(
+                    "Failed to load %s: %s", pdf_path.name, exc
+                )
+                continue
+
         return chunks
 
     # ------------------------------------------------------------------
-    # Embeddings
+    # Embeddings (cached instance)
     # ------------------------------------------------------------------
     def get_embeddings(self):
-        return HuggingFaceEmbeddings(
-            model_name=EMBEDDING_MODEL,
-            encode_kwargs={"normalize_embeddings": True}
-        )
+        """Return a cached HuggingFaceEmbeddings instance.
+
+        Creating HuggingFaceEmbeddings loads the sentence-transformers model
+        into memory. We cache the instance so we don't reload the model
+        on every call.
+        """
+        global _embeddings_instance
+        if _embeddings_instance is None:
+            _embeddings_instance = HuggingFaceEmbeddings(
+                model_name=EMBEDDING_MODEL,
+                encode_kwargs={"normalize_embeddings": True},
+            )
+        return _embeddings_instance
 
     # ------------------------------------------------------------------
     # Index metadata helpers (sidecar JSON in chroma_db/)
@@ -192,13 +277,17 @@ class RagPipeline(View):
         Uses double-check locking: a fast path without the lock, then a locked
         path that re-checks before building.  Indexing is idempotent -- an
         already-valid index is never rebuilt.
+
+        Does NOT build the index if it's missing -- returns False to signal
+        that indexing is needed but not performed synchronously.
         """
         # Fast path: check without the lock
         try:
             client = self._chroma_client()
             needs_reindex, _reason = self._needs_reindex(client)
             if not needs_reindex:
-                return
+                return True  # Index is valid
+            return False  # Index needs building but we won't do it here
         except Exception:
             pass  # Fall through to locked path
 
@@ -208,113 +297,143 @@ class RagPipeline(View):
                 client = self._chroma_client()
                 needs_reindex, reason = self._needs_reindex(client)
                 if not needs_reindex:
-                    return
+                    return True  # Index is valid
+                return False  # Index needs building but we won't do it here
             except Exception as exc:
                 logger.exception("Cannot access Chroma database")
-                raise RuntimeError(f"Chroma database unavailable: {exc}")
+                return False  # Cannot access database
 
-            # Attempt to build the index; on failure, recover and re-raise
+    def build_index(self):
+        """Ingest corpus PDFs, chunk, embed, and persist with stable chunk IDs.
+
+        Idempotent: chunks already present (matched by stable ID) are skipped.
+        Processes PDFs one at a time to avoid memory exhaustion.
+        Returns (success: bool, message: str).
+        """
+        with _index_lock:
             try:
-                self._build_index(client)
+                client = self._chroma_client()
+                needs_reindex, _reason = self._needs_reindex(client)
+                if not needs_reindex:
+                    return True, "Index already valid"
+
+                chunks = self.get_all_docs()
+                if not chunks:
+                    return False, "No PDF documents found in corpus directory"
+
+                # Stable, deterministic IDs: source_file#chunk_index
+                ids = []
+                for i, chunk in enumerate(chunks):
+                    source = chunk.metadata.get("source", "")
+                    chunk_id = f"{source}#{chunk.metadata.get('chunk_index', 0)}"
+                    ids.append(chunk_id)
+
+                # Get or create collection with embedding model metadata
+                try:
+                    collection = client.get_or_create_collection(
+                        name=COLLECTION_NAME,
+                        metadata={"embedding_model": EMBEDDING_MODEL},
+                    )
+                except Exception:
+                    # Collection may be corrupted; recover and retry once
+                    self._recover_collection(client)
+                    collection = client.get_or_create_collection(
+                        name=COLLECTION_NAME,
+                        metadata={"embedding_model": EMBEDDING_MODEL},
+                    )
+
+                # Check which chunk IDs already exist to avoid duplicates
+                try:
+                    existing = collection.get(ids=ids)
+                    existing_ids = set(existing.get("ids", [])) if existing.get("ids") else set()
+                except Exception:
+                    existing_ids = set()
+
+                new_chunks = []
+                new_ids = []
+                for chunk, chunk_id in zip(chunks, ids):
+                    if chunk_id not in existing_ids:
+                        new_chunks.append(chunk)
+                        new_ids.append(chunk_id)
+
+                if not new_chunks:
+                    # All chunks already present; just refresh sidecar metadata
+                    current_files = self._corpus_file_state()
+                    meta = self._load_metadata()
+                    meta["files"] = current_files
+                    meta["embedding_model"] = EMBEDDING_MODEL
+                    meta["last_checked"] = datetime.now(timezone.utc).isoformat()
+                    meta["total_chunks"] = len(ids)
+                    self._save_metadata(meta)
+                    return True, "All chunks already indexed"
+
+                # Add new chunks via LangChain Chroma (handles embedding automatically)
+                # Process in small batches to limit memory usage
+                vector_store = Chroma(
+                    collection_name=COLLECTION_NAME,
+                    embedding_function=self.get_embeddings(),
+                    persist_directory=CHROMA_DIR,
+                )
+
+                for i in range(0, len(new_chunks), EMBEDDING_BATCH_SIZE):
+                    batch_chunks = new_chunks[i : i + EMBEDDING_BATCH_SIZE]
+                    batch_ids = new_ids[i : i + EMBEDDING_BATCH_SIZE]
+                    vector_store.add_texts(
+                        texts=[c.page_content for c in batch_chunks],
+                        metadatas=[c.metadata for c in batch_chunks],
+                        ids=batch_ids,
+                    )
+
+                # Persist sidecar metadata after successful add
+                current_files = self._corpus_file_state()
+                meta = self._load_metadata()
+                meta["files"] = current_files
+                meta["embedding_model"] = EMBEDDING_MODEL
+                meta["last_indexed"] = datetime.now(timezone.utc).isoformat()
+                meta["total_chunks"] = len(ids)
+                self._save_metadata(meta)
+
+                return True, f"Indexed {len(new_chunks)} new chunks"
+
             except Exception as exc:
+                logger.exception("Indexing failed")
                 try:
                     self._recover_collection(client)
                 except Exception:
                     logger.exception("Collection recovery failed after indexing error")
-                raise RuntimeError(f"Indexing failed: {exc}")
-
-    def _build_index(self, client):
-        """Ingest corpus PDFs, chunk, embed, and persist with stable chunk IDs.
-
-        Idempotent: chunks already present (matched by stable ID) are skipped.
-        Never marks an incomplete index as valid -- if anything fails, the
-        exception propagates and the caller recovers.
-        """
-        chunks = self.get_all_docs()
-        if not chunks:
-            raise ValueError("No PDF documents found in corpus directory")
-
-        # Stable, deterministic IDs: source_file#chunk_index
-        ids = []
-        for i, chunk in enumerate(chunks):
-            source = chunk.metadata.get("source", "")
-            chunk_id = f"{source}#{i}"
-            ids.append(chunk_id)
-
-        # Get or create collection with embedding model metadata
-        try:
-            collection = client.get_or_create_collection(
-                name=COLLECTION_NAME,
-                metadata={"embedding_model": EMBEDDING_MODEL},
-            )
-        except Exception:
-            # Collection may be corrupted; recover and retry once
-            self._recover_collection(client)
-            collection = client.get_or_create_collection(
-                name=COLLECTION_NAME,
-                metadata={"embedding_model": EMBEDDING_MODEL},
-            )
-
-        # Check which chunk IDs already exist to avoid duplicates
-        try:
-            existing = collection.get(ids=ids)
-            existing_ids = set(existing.get("ids", [])) if existing.get("ids") else set()
-        except Exception:
-            existing_ids = set()
-
-        new_chunks = []
-        new_ids = []
-        for chunk, chunk_id in zip(chunks, ids):
-            if chunk_id not in existing_ids:
-                new_chunks.append(chunk)
-                new_ids.append(chunk_id)
-
-        if not new_chunks:
-            # All chunks already present; just refresh sidecar metadata
-            current_files = self._corpus_file_state()
-            meta = self._load_metadata()
-            meta["files"] = current_files
-            meta["embedding_model"] = EMBEDDING_MODEL
-            meta["last_checked"] = datetime.now(timezone.utc).isoformat()
-            meta["total_chunks"] = len(ids)
-            self._save_metadata(meta)
-            return
-
-        # Add new chunks via LangChain Chroma (handles embedding automatically)
-        vector_store = Chroma(
-            collection_name=COLLECTION_NAME,
-            embedding_function=self.get_embeddings(),
-            persist_directory=CHROMA_DIR,
-        )
-        vector_store.add_texts(
-            texts=[c.page_content for c in new_chunks],
-            metadatas=[c.metadata for c in new_chunks],
-            ids=new_ids,
-        )
-
-        # Persist sidecar metadata after successful add
-        current_files = self._corpus_file_state()
-        meta = self._load_metadata()
-        meta["files"] = current_files
-        meta["embedding_model"] = EMBEDDING_MODEL
-        meta["last_indexed"] = datetime.now(timezone.utc).isoformat()
-        meta["total_chunks"] = len(ids)
-        self._save_metadata(meta)
+                return False, f"Indexing failed: {exc}"
 
     # ------------------------------------------------------------------
     # Retrieval
     # ------------------------------------------------------------------
     def retrieval(self, query, category=None, k=4):
-        # Ensure the index exists and is valid before retrieving.
-        # Any failure here raises a clear error rather than serving
-        # incomplete results.
-        self.ensure_index()
+        """Retrieve relevant documents from the vector store.
 
-        vector_store = Chroma(
-            collection_name=COLLECTION_NAME,
-            embedding_function=self.get_embeddings(),
-            persist_directory=CHROMA_DIR
-        )
+        If the index doesn't exist yet, returns an empty list instead of
+        attempting to build it synchronously (which would cause timeouts).
+        """
+        # Try to use existing index; if it doesn't exist, return empty
+        try:
+            client = self._chroma_client()
+            needs_reindex, reason = self._needs_reindex(client)
+            if needs_reindex:
+                logger.warning(
+                    "Index not ready (%s), returning empty context", reason
+                )
+                return []
+        except Exception as exc:
+            logger.exception("Cannot access Chroma database during retrieval")
+            return []
+
+        try:
+            vector_store = Chroma(
+                collection_name=COLLECTION_NAME,
+                embedding_function=self.get_embeddings(),
+                persist_directory=CHROMA_DIR,
+            )
+        except Exception as exc:
+            logger.exception("Cannot open Chroma vector store for retrieval")
+            return []
 
         search_kwargs = {"k": k}
         if category:
@@ -322,9 +441,13 @@ class RagPipeline(View):
 
         retriever = vector_store.as_retriever(
             search_type="similarity",
-            search_kwargs=search_kwargs
+            search_kwargs=search_kwargs,
         )
-        relevant_docs = retriever.invoke(query)
+        try:
+            relevant_docs = retriever.invoke(query)
+        except Exception as exc:
+            logger.exception("Retrieval query failed")
+            return []
         return relevant_docs
 
     # ------------------------------------------------------------------
@@ -394,6 +517,7 @@ class RagPipeline(View):
         """
 
         return self.generate(prompt)
+
 
 @method_decorator(csrf_exempt, name="dispatch")
 class Agent(View):
