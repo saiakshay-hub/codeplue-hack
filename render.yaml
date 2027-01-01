@@ -20,7 +20,7 @@ services:
         value: "False"
 
       - key: DJANGO_ALLOWED_HOSTS
-        value: "hackbrief-ai-backend.onrender.com"
+        value: "hackbrief-ai-backend-t6j9.onrender.com"
 
       - key: DB_ENGINE
         value: "django.db.backends.mysql"
