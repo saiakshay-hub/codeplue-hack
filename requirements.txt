@@ -1,5 +1,7 @@
 Django>=6.0,<7.0
 django-cors-headers>=4.9,<5.0
+gunicorn>=22.0,<23.0
+whitenoise>=6.0,<7.0
 langchain-chroma>=1.2,<2.0
 langchain-community>=0.4,<1.0
 langchain-text-splitters>=1.2,<2.0
