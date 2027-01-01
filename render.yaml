@@ -1,7 +1,3 @@
-# Render Blueprint — HackBrief AI Backend
-# Apply this in Render dashboard: Blueprints -> "Use existing blueprint"
-# or create a Web Service manually and paste these settings.
-
 services:
   - type: web
     name: hackbrief-ai-backend
@@ -38,15 +34,15 @@ services:
       - key: DEEPSEEK_MODEL
         value: "deepseek/deepseek-v4.1-flash:free"
       - key: CORS_ALLOWED_ORIGINS
-        value: "https://your-frontend.vercel.app"
+        value: "https://codeplue-hack.vercel.app"
       - key: CSRF_TRUSTED_ORIGINS
-        value: "https://your-frontend.vercel.app"
+        value: "https://codeplue-hack.vercel.app"
       - key: SESSION_COOKIE_SECURE
         value: "True"
       - key: CSRF_COOKIE_SECURE
         value: "True"
       - key: CHROMA_DIR
-        value: "/opt/render/project/src/chroma_db"
+        value: "/tmp/chroma_db"
     disk:
       name: chroma-data
       mountPath: /opt/render/project/src/chroma_db
