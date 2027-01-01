@@ -98,7 +98,7 @@ if DEFAULT_DB_ENGINE == "django.db.backends.mysql":
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.mysql",
-            "NAME": os.environ.get("DB_NAME", "ai_analyst"),
+            "NAME": os.environ.get("DB_NAME", "ai_analytics"),
             "USER": os.environ.get("DB_USER", "root"),
             "PASSWORD": os.environ.get("DB_PASSWORD"),
             "HOST": os.environ.get("DB_HOST", "127.0.0.1"),
@@ -113,7 +113,9 @@ else:
         }
     }
 
-
+import os
+import pymysql
+pymysql.install_as_MySQLdb()
 # Password validation
 # https://docs.djangoproject.com/en/6.0/ref/settings/#auth-password-validators
 
