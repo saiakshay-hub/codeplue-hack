@@ -1,6 +1,5 @@
-# Render Blueprint — HackBrief AI Backend (Django)
+# Render Blueprint — HackBrief AI Backend (Django + MySQL)
 # Apply this in Render dashboard: Blueprints -> "Use existing blueprint"
-# or create a Web Service manually and paste these settings.
 
 services:
   - type: web
@@ -26,7 +25,7 @@ services:
       - key: DB_USER
         value: "root"
       - key: DB_PASSWORD
-        sync: false
+        value: "akshay5"
       - key: DB_HOST
         value: "127.0.0.1"
       - key: DB_PORT
@@ -51,9 +50,3 @@ services:
       name: chroma-data
       mountPath: /opt/render/project/src/chroma_db
       sizeGB: 1
-
-databases:
-  - type: postgres
-    name: hackbrief-ai-db
-    plan: free
-    ipAllowList: []
