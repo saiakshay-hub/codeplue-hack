@@ -7,7 +7,7 @@ services:
 
     buildCommand: "pip install -r requirements.txt"
 
-    startCommand: "gunicorn ai_analytics.wsgi:application --bind 0.0.0.0:$PORT --workers 2"
+    startCommand: "python manage.py migrate && gunicorn ai_analytics.wsgi:application --bind 0.0.0.0:$PORT --workers 2"
 
     envVars:
       - key: DJANGO_SETTINGS_MODULE
