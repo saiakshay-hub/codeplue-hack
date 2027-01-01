@@ -1,49 +1,66 @@
+
 services:
   - type: web
     name: hackbrief-ai-backend
     env: python
     region: oregon
     plan: free
+
     buildCommand: "pip install -r requirements.txt"
-    startCommand: "python manage.py migrate && gunicorn ai_analytics.wsgi:application --bind 0.0.0.0:$PORT --workers 2"
+
+    startCommand: "gunicorn ai_analytics.wsgi:application --bind 0.0.0.0:$PORT --workers 1 --threads 1 --timeout 180"
+
     envVars:
       - key: DJANGO_SETTINGS_MODULE
         value: ai_analytics.settings
+
       - key: DJANGO_SECRET_KEY
         generateValue: true
+
       - key: DJANGO_DEBUG
         value: "False"
+
       - key: DJANGO_ALLOWED_HOSTS
         value: "hackbrief-ai-backend-t6j9.onrender.com"
+
       - key: DB_ENGINE
         value: "django.db.backends.mysql"
+
       - key: DB_NAME
         value: "sys"
+
       - key: DB_USER
-        value: "32PELDKFsZ5LjcC.root"
+        sync: false
+
       - key: DB_PASSWORD
-        value: "g77eV9hT1L7MT8kd"
+        sync: false
+
       - key: DB_HOST
         value: "gateway01.ap-northeast-1.prod.aws.tidbcloud.com"
+
       - key: DB_PORT
         value: "4000"
+
       - key: DEEPSEEK_API_KEY
         sync: false
+
       - key: DEEPSEEK_BASE_URL
         value: "https://api.numes.ai/api/v1"
+
       - key: DEEPSEEK_MODEL
         value: "deepseek/deepseek-v4.1-flash:free"
+
       - key: CORS_ALLOWED_ORIGINS
         value: "https://codeplue-hack.vercel.app"
+
       - key: CSRF_TRUSTED_ORIGINS
         value: "https://codeplue-hack.vercel.app"
+
       - key: SESSION_COOKIE_SECURE
         value: "True"
+
       - key: CSRF_COOKIE_SECURE
         value: "True"
+
       - key: CHROMA_DIR
         value: "/tmp/chroma_db"
-    disk:
-      name: chroma-data
-      mountPath: /opt/render/project/src/chroma_db
-      sizeGB: 1
