@@ -26,19 +26,19 @@ services:
         value: "django.db.backends.mysql"
 
       - key: DB_NAME
-        value: "ai_analyst"
+        value: "sys"
 
       - key: DB_USER
-        sync: false
+        value: "32PELDKFsZ5LjcC.root"
 
       - key: DB_PASSWORD
-        sync: false
+        value: "g77eV9hT1L7MT8kd"
 
       - key: DB_HOST
-        sync: false
+        value: "gateway01.ap-northeast-1.prod.aws.tidbcloud.com"
 
       - key: DB_PORT
-        value: "3306"
+        value: "4000"
 
       - key: DEEPSEEK_API_KEY
         sync: false
